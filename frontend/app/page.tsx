@@ -99,7 +99,8 @@ export default function Home() {
           if (payload === '[DONE]') continue;
           const message = JSON.parse(payload);
           if (message.type === 'sources') found = message.sources;
-          else text += message.text;
+          // Some models write citations as 【1】; show them all as [1]
+          else text = (text + message.text).replace(/【(\d+)[^】]*】/g, '[$1]');
           setAnswer(text);
         }
       }
