@@ -8,8 +8,8 @@ collection = chroma_client.get_or_create_collection(
     metadata={"hnsw:space": "cosine"}
 )
 
-def chunk_transcript(transcript: str, video_id: str, chunk_size: int = 512, overlap: int = 64):
-    """Split transcript into overlapping chunks"""
+def chunk_transcript(transcript: str, video_id: str, chunk_size: int = 180, overlap: int = 30):
+    """Split text into overlapping chunks, sized in words to fit the embedding model"""
     words = transcript.split()
     chunks = []
     
@@ -43,7 +43,7 @@ def store_video(video_id: str, transcript: str, metadata: dict):
         })
     
     if ids:
-        collection.add(ids=ids, documents=documents, metadatas=metadatas)
+        collection.upsert(ids=ids, documents=documents, metadatas=metadatas)
     
     return len(chunks)
 

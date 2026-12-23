@@ -1,16 +1,17 @@
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from typing import Optional, Dict
+from uuid import uuid4
+from app.ingestion.documents import MAX_BYTES, extract_text
 from app.ingestion.youtube import process_youtube_video
 from app.ingestion.instagram import process_instagram_reel
 from app.rag.vector_store import store_video
-from app.rag.chain import ask_question, ask_question_streaming
+from app.rag.chain import ask_question, stream_events
 import os
 import traceback
 import time
-import asyncio
 from datetime import datetime
 from dotenv import load_dotenv
 
@@ -21,7 +22,7 @@ app = FastAPI(title="Creatorjoy RAG API")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -52,6 +53,9 @@ class AskRequest(BaseModel):
     query: str
     video_a_id: Optional[str] = None
     video_b_id: Optional[str] = None
+
+    def source_ids(self):
+        return [i for i in (self.video_a_id, self.video_b_id) if i]
 
 @app.get("/")
 def root():
@@ -143,46 +147,38 @@ async def store(request: StoreRequest):
         print(f"ERROR: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.post("/ask")
-async def ask(request: AskRequest):
+@app.post("/upload-document")
+def upload_document(file: UploadFile = File(...)):
+    filename = file.filename or "document"
     try:
-        result = ask_question(
-            request.query, 
-            request.video_a_id, 
-            request.video_b_id
-        )
-        return result
+        text = extract_text(filename, file.file.read(MAX_BYTES + 1))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    document_id = f"doc_{uuid4().hex}"
+    chunks = store_video(document_id, text, {"title": filename})
+    return {"document_id": document_id, "filename": filename, "words": len(text.split()), "chunks": chunks}
+
+@app.post("/ask")
+def ask(request: AskRequest):
+    try:
+        return ask_question(request.query, request.source_ids())
     except Exception as e:
         print(f"ERROR: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=502, detail="The AI service is unavailable. Please try again.")
 
 @app.post("/ask-stream")
-async def ask_stream(request: AskRequest):
-    """Ask a question using RAG with streaming response (SSE format)"""
-    try:
-        async def generate():
-            async for chunk in ask_question_streaming(
-                request.query, 
-                request.video_a_id, 
-                request.video_b_id
-            ):
-                # Send each chunk as a Server-Sent Event
-                yield f"data: {chunk}\n\n"
-                await asyncio.sleep(0.01)
-            yield "data: [DONE]\n\n"
-        
-        return StreamingResponse(
-            generate(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            }
-        )
-    except Exception as e:
-        print(f"ERROR: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+def ask_stream(request: AskRequest):
+    """Answer a question as Server-Sent Events, each holding one JSON object"""
+    def generate():
+        for event in stream_events(request.query, request.source_ids()):
+            yield f"data: {event}\n\n"
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 @app.post("/compare")
 async def compare_videos(request: CompareRequest):

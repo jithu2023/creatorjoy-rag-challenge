@@ -81,10 +81,7 @@ def get_youtube_metadata(video_id: str):
     }
 
 def get_youtube_transcript(video_id: str) -> str:
-    # Check if running on Render (cloud deployment)
-    if os.environ.get('RENDER') or os.environ.get('RENDER_GIT_COMMIT'):
-        return "This is a demonstration transcript for the YouTube video. The creator discusses engaging content, shares insights about their niche, and encourages viewer interaction."
-    
+    """Return the captions, or an empty string when they cannot be fetched."""
     try:
         ydl_opts = {
             'quiet': True,
@@ -104,7 +101,7 @@ def get_youtube_transcript(video_id: str) -> str:
             elif 'en' in info.get('automatic_captions', {}):
                 subtitle_url = info['automatic_captions']['en'][0]['url']
             else:
-                return "[Transcript not available for this video]"
+                return ""
             
             response = requests.get(subtitle_url)
             content = response.text
@@ -134,10 +131,11 @@ def get_youtube_transcript(video_id: str) -> str:
             
             transcript = " ".join(text_lines)
             transcript = re.sub(r'\s+', ' ', transcript).strip()
-            return transcript if transcript else "[Transcript found but empty]"
+            return transcript
             
     except Exception as e:
-        return f"[Transcript temporarily unavailable: {str(e)}]"
+        print(f"Captions unavailable for {video_id}: {e}")
+        return ""
 
 def process_youtube_video(url: str) -> dict:
     video_id = extract_video_id(url)

@@ -8,128 +8,111 @@ const BACKEND_URL = process.env.NEXT_PUBLIC_BACKEND_URL || 'http://localhost:800
 
 export default function Home() {
   const [youtubeUrl, setYoutubeUrl] = useState('');
-  const [instagramUrl, setInstagramUrl] = useState('');
+  const [documentFile, setDocumentFile] = useState<File | null>(null);
+  const [notice, setNotice] = useState('');
   const [videoAData, setVideoAData] = useState<any>(null);
   const [videoBData, setVideoBData] = useState<any>(null);
   const [query, setQuery] = useState('');
   const [answer, setAnswer] = useState('');
-  const [sources, setSources] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
   const [chatHistory, setChatHistory] = useState<{question: string, answer: string, sources: any[]}[]>([]);
 
-  const processVideo = async (url: string, platform: 'youtube' | 'instagram') => {
-    const endpoint = platform === 'youtube' ? '/process-youtube' : '/process-instagram';
-    try {
-      const res = await axios.post(`${BACKEND_URL}${endpoint}`, { url });
-      return res.data;
-    } catch (err) {
-      console.error(err);
-      return null;
-    }
-  };
-
   const handleIngest = async () => {
-    if (!youtubeUrl && !instagramUrl) {
-      alert('Please enter at least one video URL');
+    if (!youtubeUrl && !documentFile) {
+      setNotice('Choose a document or paste a YouTube link first.');
       return;
     }
-    
+
     setLoading(true);
-    
+    setNotice('Loading. The first request can take a minute while the server wakes up.');
+    const problems: string[] = [];
+    setVideoAData(null);
+    setVideoBData(null);
+
+    if (documentFile) {
+      try {
+        const form = new FormData();
+        form.append('file', documentFile);
+        const { data } = await axios.post(`${BACKEND_URL}/upload-document`, form);
+        setVideoBData(data);
+      } catch (err) {
+        problems.push((axios.isAxiosError(err) && err.response?.data?.detail) || 'The document could not be uploaded.');
+      }
+    }
+
     if (youtubeUrl) {
-      const result = await processVideo(youtubeUrl, 'youtube');
-      setVideoAData(result);
-      
-      if (result && result.transcript) {
-        await axios.post(`${BACKEND_URL}/store`, {
-          video_id: result.video_id,
-          transcript: result.transcript,
-          metadata: {
-            title: result.title,
-            creator: result.creator,
-            views: result.views,
-            engagement_rate: result.engagement_rate
-          }
-        });
+      try {
+        const { data } = await axios.post(`${BACKEND_URL}/process-youtube`, { url: youtubeUrl });
+        if (data.transcript) {
+          await axios.post(`${BACKEND_URL}/store`, {
+            video_id: data.video_id,
+            transcript: data.transcript,
+            metadata: { title: data.title, creator: data.creator }
+          });
+        } else {
+          problems.push('YouTube did not provide captions for this video, so only its statistics are shown.');
+        }
+        setVideoAData(data);
+      } catch {
+        problems.push('The YouTube video could not be loaded.');
       }
     }
-    
-    if (instagramUrl) {
-      const result = await processVideo(instagramUrl, 'instagram');
-      setVideoBData(result);
-      
-      if (result && result.transcript && !result.transcript.includes('mock')) {
-        await axios.post(`${BACKEND_URL}/store`, {
-          video_id: result.video_id,
-          transcript: result.transcript,
-          metadata: {
-            title: result.title,
-            creator: result.creator,
-            views: result.views,
-            engagement_rate: result.engagement_rate
-          }
-        });
-      }
-    }
-    
+
+    setNotice(problems.join(' ') || 'Ready. Ask a question below.');
     setLoading(false);
   };
 
   const handleAsk = async () => {
-    if (!query) return;
-    
+    if (!query || loading) return;
+
+    const question = query;
     setLoading(true);
     setIsStreaming(true);
     setAnswer('');
-    setSources([]);
-    
+    let text = '';
+    let found: any[] = [];
+
     try {
       const response = await fetch(`${BACKEND_URL}/ask-stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          query,
-          video_a_id: videoAData?.video_id,
-          video_b_id: videoBData?.video_id
+          query: question,
+          video_a_id: videoAData?.transcript ? videoAData.video_id : null,
+          video_b_id: videoBData?.document_id ?? null
         })
       });
-      
-      const reader = response.body?.getReader();
+      if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
+
+      const reader = response.body.getReader();
       const decoder = new TextDecoder();
-      let accumulatedAnswer = '';
-      
-      if (reader) {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          
-          const chunk = decoder.decode(value);
-          // Parse SSE format: data: text\n\n
-          const lines = chunk.split('\n');
-          for (const line of lines) {
-            if (line.startsWith('data: ')) {
-              const content = line.slice(6);
-              if (content === '[DONE]') continue;
-              accumulatedAnswer += content;
-              setAnswer(accumulatedAnswer);
-            }
-          }
+      let buffer = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split('\n\n');
+        buffer = events.pop() ?? '';
+        for (const event of events) {
+          const payload = event.replace(/^data: /, '');
+          if (payload === '[DONE]') continue;
+          const message = JSON.parse(payload);
+          if (message.type === 'sources') found = message.sources;
+          else text += message.text;
+          setAnswer(text);
         }
       }
-      
-      // After streaming completes, add to chat history
-      setChatHistory(prev => [...prev, { 
-        question: query, 
-        answer: accumulatedAnswer,
-        sources: sources 
-      }]);
-      setQuery('');
-      
     } catch (err) {
       console.error(err);
-      setAnswer('Error: Could not get response from server');
+      text = text || 'The server did not answer. Please try again in a minute.';
     }
+
+    // Show only the passages the answer actually cites
+    const cited = found.filter((s) => text.includes(`[${s.number}]`));
+    setChatHistory(prev => [...prev, { question, answer: text, sources: cited }]);
+    setQuery('');
+    setAnswer('');
     setIsStreaming(false);
     setLoading(false);
   };
@@ -137,7 +120,6 @@ export default function Home() {
   const clearChat = () => {
     setChatHistory([]);
     setAnswer('');
-    setSources([]);
   };
 
   return (
@@ -152,13 +134,13 @@ export default function Home() {
         <div className="text-center mb-10">
           <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/5 backdrop-blur-sm border border-white/10 text-sm text-gray-400 mb-4">
             <span className="w-2 h-2 rounded-full bg-green-400 animate-pulse"></span>
-            AI-Powered Analysis
+            RAG demo
           </div>
           <h1 className="text-5xl md:text-6xl font-bold mb-4 bg-gradient-to-r from-blue-400 via-purple-400 to-pink-400 bg-clip-text text-transparent">
-            Creator Intelligence
+            Ask Your Documents
           </h1>
           <p className="text-gray-400 text-lg max-w-2xl mx-auto">
-            Compare YouTube and Instagram Reels performance with AI-powered insights and actionable recommendations
+            Upload a document or add a YouTube video, then ask questions. Answers cite the passages they came from.
           </p>
         </div>
 
@@ -216,61 +198,27 @@ export default function Home() {
             </div>
           </div>
 
-          {/* Instagram Card */}
-          <div className="group relative bg-white/5 backdrop-blur-sm rounded-2xl border border-white/10 hover:border-pink-500/30 transition-all duration-300 overflow-hidden">
-            <div className="absolute inset-0 bg-gradient-to-br from-pink-500/5 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-300"></div>
-            <div className="relative p-6">
-              <div className="flex items-center gap-3 mb-4">
-                <div className="w-10 h-10 rounded-xl bg-pink-500/20 flex items-center justify-center">
-                  <svg className="w-5 h-5 text-pink-500" fill="currentColor" viewBox="0 0 24 24">
-                    <path d="M12 2c2.717 0 3.056.01 4.122.06 1.065.05 1.79.217 2.428.465.66.254 1.216.598 1.772 1.153.509.5.902 1.105 1.153 1.772.247.637.415 1.363.465 2.428.047 1.066.06 1.405.06 4.122 0 2.717-.01 3.056-.06 4.122-.05 1.065-.218 1.79-.465 2.428-.254.66-.598 1.216-1.153 1.772-.5.509-1.105.902-1.772 1.153-.637.247-1.363.415-2.428.465-1.066.047-1.405.06-4.122.06-2.717 0-3.056-.01-4.122-.06-1.065-.05-1.79-.218-2.428-.465-.66-.254-1.216-.598-1.772-1.153-.509-.5-.902-1.105-1.153-1.772-.247-.637-.415-1.363-.465-2.428-.047-1.066-.06-1.405-.06-4.122 0-2.717.01-3.056.06-4.122.05-1.065.218-1.79.465-2.428.254-.66.598-1.216 1.153-1.772.5-.509 1.105-.902 1.772-1.153.637-.247 1.363-.415 2.428-.465C8.944 2.01 9.283 2 12 2zm0 5a5 5 0 100 10 5 5 0 000-10z"/>
-                  </svg>
-                </div>
-                <h2 className="text-xl font-semibold text-white">Instagram Reel</h2>
-              </div>
-              
-              <input
-                type="text"
-                placeholder="https://instagram.com/reel/..."
-                className="w-full px-4 py-3 rounded-xl bg-white/10 border border-white/20 focus:border-pink-500 focus:outline-none transition-all text-white placeholder:text-gray-500"
-                value={instagramUrl}
-                onChange={(e) => setInstagramUrl(e.target.value)}
-              />
-              
-              {videoBData && (
-                <div className="mt-4 p-4 rounded-xl bg-white/5 border border-white/10">
-                  <div className="flex items-start justify-between">
-                    <div className="flex-1">
-                      <p className="text-sm text-gray-400">Title</p>
-                      <p className="font-medium text-white text-sm line-clamp-2">{videoBData.title}</p>
-                      <div className="grid grid-cols-2 gap-3 mt-3">
-                        <div>
-                          <p className="text-xs text-gray-500">Creator</p>
-                          <p className="text-sm text-white">{videoBData.creator}</p>
-                        </div>
-                        <div>
-                          <p className="text-xs text-gray-500">Views</p>
-                          <p className="text-sm text-white">{videoBData.views?.toLocaleString()}</p>
-                        </div>
-                        <div>
-                          <p className="text-xs text-gray-500">Engagement</p>
-                          <p className="text-sm font-semibold text-green-400">{videoBData.engagement_rate}%</p>
-                        </div>
-                        <div>
-                          <p className="text-xs text-gray-500">Hashtags</p>
-                          <p className="text-sm text-white truncate">{videoBData.hashtags?.slice(0, 2).join(', ') || '—'}</p>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
+          {/* Document Card */}
+          <div className="rounded-2xl bg-white/5 border border-white/10 p-6">
+            <h2 className="text-xl font-semibold text-white mb-1">Document</h2>
+            <p className="text-sm text-gray-400 mb-4">PDF, DOCX or TXT, up to 5 MB. This is a public demo, so don&apos;t upload anything private.</p>
+            <input
+              type="file"
+              aria-label="Choose a document"
+              accept=".pdf,.docx,.txt"
+              onChange={(e) => setDocumentFile(e.target.files?.[0] ?? null)}
+              className="w-full text-sm text-gray-300 file:mr-4 file:px-4 file:py-3 file:rounded-xl file:border-0 file:bg-white/10 file:text-white"
+            />
+            {videoBData && (
+              <p className="mt-4 text-sm text-green-400">
+                {videoBData.filename}: {videoBData.words.toLocaleString()} words loaded
+              </p>
+            )}
           </div>
         </div>
 
         {/* Ingest Button */}
-        <div className="flex justify-center mb-12">
+        <div className="flex flex-col items-center gap-3 mb-12">
           <button
             onClick={handleIngest}
             disabled={loading}
@@ -286,10 +234,11 @@ export default function Home() {
               </span>
             ) : (
               <span className="flex items-center gap-2">
-                🚀 Analyze Videos
+                Load content
               </span>
             )}
           </button>
+          {notice && <p role="status" className="text-sm text-gray-300 text-center">{notice}</p>}
         </div>
 
         {/* Chat Section */}
@@ -302,7 +251,7 @@ export default function Home() {
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" />
                   </svg>
                 </div>
-                <h2 className="text-xl font-semibold text-white">AI Conversation</h2>
+                <h2 className="text-xl font-semibold text-white">Questions and answers</h2>
               </div>
               {chatHistory.length > 0 && (
                 <button
@@ -328,8 +277,8 @@ export default function Home() {
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
                     </svg>
                   </div>
-                  <p className="text-gray-400">Ask questions about your videos</p>
-                  <p className="text-sm text-gray-500 mt-1">Try: "Why did Video A perform better?"</p>
+                  <p className="text-gray-400">Ask questions about your content</p>
+                  <p className="text-sm text-gray-500 mt-1">Try: &quot;What does this say about refunds?&quot;</p>
                 </div>
               ) : (
                 chatHistory.map((chat, idx) => (
@@ -346,11 +295,11 @@ export default function Home() {
                         </div>
                         {chat.sources && chat.sources.length > 0 && (
                           <div className="mt-3 pt-2 border-t border-white/10">
-                            <p className="text-xs text-gray-500 mb-1">📎 Sources:</p>
+                            <p className="text-xs text-gray-500 mb-1">Sources</p>
                             <div className="flex flex-wrap gap-2">
                               {chat.sources.map((s, i) => (
-                                <span key={i} className="text-xs bg-white/5 px-2 py-1 rounded-md text-gray-400">
-                                  Video {s.video_id?.slice(0, 8)} (Chunk {s.chunk_index})
+                                <span key={i} title={s.text} className="text-xs bg-white/5 px-2 py-1 rounded-md text-gray-400">
+                                  [{s.number}] {s.title}, passage {s.chunk_index + 1}
                                 </span>
                               ))}
                             </div>
@@ -381,7 +330,7 @@ export default function Home() {
             <div className="flex gap-3">
               <input
                 type="text"
-                placeholder="Ask about your videos..."
+                placeholder="Ask about your content..."
                 className="flex-1 px-4 py-3 rounded-xl bg-white/10 border border-white/20 focus:border-purple-500 focus:outline-none transition-all text-white placeholder:text-gray-500"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
@@ -400,7 +349,7 @@ export default function Home() {
 
         {/* Footer */}
         <div className="text-center mt-8 text-xs text-gray-500">
-          Powered by Groq LLM • ChromaDB • YouTube API
+          Built with FastAPI, ChromaDB, Groq and Next.js
         </div>
       </div>
 
